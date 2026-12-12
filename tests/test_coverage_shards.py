@@ -30,20 +30,48 @@ def _load_workflow():
     return yaml.safe_load(_WORKFLOW_PATH.read_text())
 
 
-def _plan_legs(workflow, scope, shards_input, matched_count, tmp_path):
-    """The matrix legs Plan's own script lays out."""
+_SELF_HOSTED = '["self-hosted","linux","x64","soltein"]'
+
+
+def _plan_outputs(workflow, scope, shards_input, matched_count, tmp_path, **overrides):
+    """Plan's own script run with the env the workflow gives it; returns its GITHUB_OUTPUT lines as a dict."""
     plan_step = next(step for step in workflow["jobs"]["Plan"]["steps"] if step.get("id") == "plan")
     output_path = tmp_path / "plan_output"
+    output_path.write_text("")
     env = dict(
         os.environ,
         SCOPE=scope,
         SHARDS=shards_input,
         MATCHED_COUNT=str(matched_count),
+        RUNS_ON='"ubuntu-latest"',
+        RUNS_ON_OVERFLOW='"ubuntu-latest"',
+        RUNNER_ENV="github-hosted",
+        RESERVATION_ID="1-1",
+        SHOULD_SKIP="false",
         GITHUB_OUTPUT=str(output_path),
+        GITHUB_STEP_SUMMARY=str(tmp_path / "summary"),
+    )
+    env.update(overrides)
+    assert set(plan_step["env"]) <= set(env), (
+        f"Plan reads env this test does not set: {set(plan_step['env']) - set(env)}"
     )
     subprocess.run(["bash", "-c", plan_step["run"]], env=env, check=True)
-    shard_line = next(line for line in output_path.read_text().splitlines() if line.startswith("shard-list="))
-    return json.loads(shard_line.split("=", 1)[1])
+    return dict(line.split("=", 1) for line in output_path.read_text().splitlines())
+
+
+def _plan_legs(workflow, scope, shards_input, matched_count, tmp_path):
+    """The matrix legs Plan's own script lays out."""
+    return json.loads(_plan_outputs(workflow, scope, shards_input, matched_count, tmp_path)["shard-list"])
+
+
+def _fake_capacity(tmp_path, answer):
+    """A solt-ci-capacity on PATH that grants ``answer`` runners and logs what it was asked."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    script = bin_dir / "solt-ci-capacity"
+    script.write_text(f'#!/bin/sh\necho "$@" >> "{tmp_path / "asked"}"\necho {answer}\n')
+    script.chmod(0o755)
+    return f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
 
 
 def _narrowing_block(test_step):
@@ -81,6 +109,67 @@ class TestCoverageShardSplit:
             tested += leg_run.stdout.strip().splitlines()[-1].split(",")
         assert len(tested) == module_count, f"{len(tested)} module runs on {len(legs)} legs for {module_count} modules"
         assert sorted(tested) == modules
+
+
+class TestSelfHostedOverflow:
+    """Plan sends to runs-on only the shards the self-hosted machine has a free runner for; the rest go to
+    runs-on-overflow so they start at once instead of queueing."""
+
+    def test_shards_without_a_free_runner_go_to_the_overflow(self, tmp_path):
+        outputs = _plan_outputs(
+            _load_workflow(),
+            "changed",
+            "1",
+            40,
+            tmp_path,
+            RUNS_ON=_SELF_HOSTED,
+            RUNNER_ENV="self-hosted",
+            PATH=_fake_capacity(tmp_path, 1),
+        )
+        assert json.loads(outputs["shard-runs-on"]) == [json.loads(_SELF_HOSTED), "ubuntu-latest", "ubuntu-latest"]
+        assert (tmp_path / "asked").read_text().split() == ["reserve", "3", "1-1"]
+        assert "1 on runs-on, 2 on runs-on-overflow" in (tmp_path / "summary").read_text()
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            pytest.param({"RUNNER_ENV": "github-hosted"}, id="plan-on-github"),
+            pytest.param({"RUNS_ON": '"ubuntu-latest"'}, id="runs-on-github"),
+            pytest.param({"SHOULD_SKIP": "true"}, id="nothing-to-test"),
+        ],
+    )
+    def test_capacity_is_not_asked_when_it_does_not_apply(self, overrides, tmp_path):
+        env = {"RUNS_ON": _SELF_HOSTED, "RUNNER_ENV": "self-hosted", "PATH": _fake_capacity(tmp_path, 0)}
+        env.update(overrides)
+        outputs = _plan_outputs(_load_workflow(), "changed", "1", 40, tmp_path, **env)
+        assert json.loads(outputs["shard-runs-on"]) == [json.loads(env["RUNS_ON"])] * 3
+        assert not (tmp_path / "asked").exists()
+
+    def test_without_the_capacity_script_every_shard_stays_on_runs_on(self, tmp_path):
+        outputs = _plan_outputs(
+            _load_workflow(),
+            "changed",
+            "1",
+            40,
+            tmp_path,
+            RUNS_ON=_SELF_HOSTED,
+            RUNNER_ENV="self-hosted",
+        )
+        assert json.loads(outputs["shard-runs-on"]) == [json.loads(_SELF_HOSTED)] * 3
+
+    @pytest.mark.parametrize("answer", ["", "oops"])
+    def test_a_broken_answer_keeps_every_shard_on_runs_on(self, answer, tmp_path):
+        outputs = _plan_outputs(
+            _load_workflow(),
+            "changed",
+            "1",
+            40,
+            tmp_path,
+            RUNS_ON=_SELF_HOSTED,
+            RUNNER_ENV="self-hosted",
+            PATH=_fake_capacity(tmp_path, answer),
+        )
+        assert json.loads(outputs["shard-runs-on"]) == [json.loads(_SELF_HOSTED)] * 3
 
 
 def test_inline_python_holds_no_backtick():
