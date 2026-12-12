@@ -18,6 +18,18 @@ name: Coverage (test) - Reusable
 on:
   workflow_call:
     inputs:
+      runs-on:
+        description: >-
+          JSON runs-on for the Coverage (Odoo test) shards: a label string ('"ubuntu-latest"') or a label list ('["self-hosted","linux","x64","soltein"]'). Callers pass a repository variable so a self-hosted runner can be switched off without editing the workflow.
+        required: false
+        type: string
+        default: '"ubuntu-latest"'
+      runs-on-light:
+        description: >-
+          JSON runs-on for the short jobs (Detect, Plan, Combine). Same format as runs-on; defaults to GitHub-hosted.
+        required: false
+        type: string
+        default: '"ubuntu-latest"'
       sibling-repos:
         description: |
           Newline-separated additional module repos this depends on, each
@@ -178,7 +190,7 @@ jobs:
     name: Plan shard matrix
     needs: [ Detect ]
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(inputs.runs-on-light) }}
     outputs:
       shard-list: ${{ steps.plan.outputs.shard-list }}
     steps:
@@ -228,7 +240,7 @@ jobs:
   Detect:
     name: Detect whether there is anything to test
     if: inputs.scope == 'changed'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(inputs.runs-on-light) }}
     outputs:
       should-skip: ${{ steps.detect.outputs.should-skip }}
       # How many modules Coverage's own scope='changed' narrowing (the "Run
@@ -349,7 +361,7 @@ jobs:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.Plan.outputs.shard-list) }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
     # See coverage-timeout-minutes' own description above for why this is a
     # backstop against a genuine hang (e.g. a cancellation that somehow still
     # didn't reach the Odoo child - see odoo_test_runner.py's own SIGTERM
@@ -365,8 +377,10 @@ jobs:
           POSTGRES_USER: odoo
           POSTGRES_PASSWORD: odoo
           POSTGRES_DB: postgres
+        # Host port left to Docker: several shards share one self-hosted machine. The test step
+        # reads the port GitHub assigned from job.services (DB_PORT).
         ports:
-          - 5432:5432
+          - 5432
         options: >-
           --health-cmd pg_isready
           --health-interval 5s
@@ -375,6 +389,8 @@ jobs:
 
     steps:
       - name: Free disk space
+        # GitHub-hosted only: on a self-hosted runner this would need sudo and prune the host's images.
+        if: runner.environment == 'github-hosted'
         run: |
           # This job's own footprint is already large before it does anything of
           # its own: Odoo core, up to 11 sibling-repo clones, and a heavy
@@ -453,6 +469,8 @@ jobs:
           cache: 'pip'
 
       - name: Install system build dependencies
+        # GitHub-hosted only: a self-hosted runner has no sudo; these packages are installed on the host once.
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -559,6 +577,7 @@ jobs:
         env:
           ADDONS_PATH: ${{ steps.addons_path.outputs.value }}
           SOLT_ODOO_VERSION: ${{ inputs.odoo-version }}
+          DB_PORT: ${{ job.services.postgres.ports['5432'] }}
           SCOPE: ${{ inputs.scope }}
           # The legs this matrix really has, not inputs.shards: for
           # scope='changed' Plan sizes the matrix from the changed-module
@@ -687,10 +706,11 @@ jobs:
             echo "Shard $SHARD_INDEX/$SHARDS: testing $MODULES_CSV"
           fi
 
-          # DB_HOST/DB_PORT/DB_USER/DB_PASSWORD are not set here - SoltConfig's
-          # own defaults (localhost/5432/odoo/odoo) already match the postgres
-          # service above exactly. Scratch-DB create/drop is now handled
-          # internally by solt-test-module, not this workflow.
+          # DB_PORT comes from this step's env (the host port Docker gave the
+          # postgres service); DB_HOST/DB_USER/DB_PASSWORD keep SoltConfig's
+          # defaults (localhost/odoo/odoo), which match the service above.
+          # Scratch-DB create/drop is now handled internally by
+          # solt-test-module, not this workflow.
           #
           # modules-tested carries this step's *final* MODULES_CSV (narrowed by
           # scope=changed, or the untouched full list otherwise) to the Coverage
@@ -1001,7 +1021,7 @@ jobs:
     name: Combine shard results
     needs: [ Detect, Coverage ]
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(inputs.runs-on-light) }}
     outputs:
       test_result: ${{ steps.combine.outputs.test_result }}
       coverage_pct: ${{ steps.combine.outputs.coverage_pct }}
