@@ -745,7 +745,11 @@ jobs:
           # file downloaded into a shard-named subdirectory may not match).
           export COVERAGE_FILE="$PWD/shard-output/.coverage.shard${SHARD_INDEX}"
           set +e
-          solt-test-module "$MODULES_CSV" --addons-path "$ADDONS_PATH" --config repo/.solt-hooks.yaml 2>&1 | tee test_output.txt
+          # SOLT_TEST_HTTP_PORT: set by a self-hosted runner (its .env) so the Odoo
+          # test servers of shards running side by side on one machine don't all
+          # take test_http_port (18069). Unset on GitHub-hosted: one job per VM.
+          solt-test-module "$MODULES_CSV" --addons-path "$ADDONS_PATH" --config repo/.solt-hooks.yaml \
+            ${SOLT_TEST_HTTP_PORT:+--http-port "$SOLT_TEST_HTTP_PORT"} 2>&1 | tee test_output.txt
           RESULT=${PIPESTATUS[0]}
           set -e
           echo "result=$RESULT" >> "$GITHUB_OUTPUT"
