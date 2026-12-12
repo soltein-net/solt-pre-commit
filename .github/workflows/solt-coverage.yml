@@ -30,6 +30,12 @@ on:
         required: false
         type: string
         default: '"ubuntu-latest"'
+      runs-on-overflow:
+        description: >-
+          JSON runs-on for the shards a self-hosted machine has no free runner for. When runs-on names a self-hosted runner and Plan runs on that machine, Plan asks its `solt-ci-capacity` script how many test runners are free and sends only that many shards to runs-on; the rest go here, so they start at once instead of queueing. Machines without the script keep every shard on runs-on.
+        required: false
+        type: string
+        default: '"ubuntu-latest"'
       sibling-repos:
         description: |
           Newline-separated additional module repos this depends on, each
@@ -193,6 +199,7 @@ jobs:
     runs-on: ${{ fromJSON(inputs.runs-on-light) }}
     outputs:
       shard-list: ${{ steps.plan.outputs.shard-list }}
+      shard-runs-on: ${{ steps.plan.outputs.shard-runs-on }}
     steps:
       - name: Compute shard list
         id: plan
@@ -200,9 +207,14 @@ jobs:
           SHARDS: ${{ inputs.shards }}
           SCOPE: ${{ inputs.scope }}
           MATCHED_COUNT: ${{ needs.Detect.outputs.matched-count }}
+          RUNS_ON: ${{ inputs.runs-on }}
+          RUNS_ON_OVERFLOW: ${{ inputs.runs-on-overflow }}
+          RUNNER_ENV: ${{ runner.environment }}
+          RESERVATION_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          SHOULD_SKIP: ${{ needs.Detect.outputs.should-skip }}
         run: |
-          python3 -c "
-          import json, math, os
+          shards=$(python3 -c "
+          import math, os
 
           scope = os.environ['SCOPE']
           shards = int(os.environ['SHARDS'])
@@ -212,9 +224,31 @@ jobs:
               if matched_raw.isdigit() and int(matched_raw) > 0:
                   shards = max(1, min(8, math.ceil(int(matched_raw) / 15)))
 
-          shards = max(1, shards)
+          print(max(1, shards))
+          ")
+
+          # Self-hosted overflow: only Plan, on the self-hosted machine itself, can see how many of its
+          # test runners are idle right now. Shards it has no runner for go to runs-on-overflow instead of
+          # queueing. Any doubt (no script, script error) keeps today's behavior: everything on runs-on.
+          granted=$shards
+          if [ "$SHOULD_SKIP" != true ] && [ "$RUNNER_ENV" = self-hosted ] && command -v solt-ci-capacity >/dev/null &&
+             python3 -c 'import json, os, sys; r = json.loads(os.environ["RUNS_ON"]); sys.exit("self-hosted" not in (r if isinstance(r, list) else [r]))'; then
+            granted=$(solt-ci-capacity reserve "$shards" "$RESERVATION_ID") || granted=$shards
+            [[ "$granted" =~ ^[0-9]+$ ]] || granted=$shards
+          fi
+
+          python3 -c "
+          import json, os, sys
+
+          shards, granted = int(sys.argv[1]), int(sys.argv[2])
+          runs_on = json.loads(os.environ['RUNS_ON'])
+          overflow = json.loads(os.environ['RUNS_ON_OVERFLOW'])
           print('shard-list=' + json.dumps(list(range(shards))))
-          " >> "$GITHUB_OUTPUT"
+          print('shard-runs-on=' + json.dumps([runs_on if i < granted else overflow for i in range(shards)]))
+          " "$shards" "$granted" >> "$GITHUB_OUTPUT"
+          if [ "$granted" -lt "$shards" ]; then
+            echo "Shards: $granted on runs-on, $((shards - granted)) on runs-on-overflow (no free self-hosted runner)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
 
   # ---------------------------------------------------------------------------
   # DETECT - scope='changed' only: is there anything at all worth spinning up
@@ -361,7 +395,8 @@ jobs:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.Plan.outputs.shard-list) }}
-    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    # Per shard: runs-on, or runs-on-overflow when Plan found no free self-hosted runner for it.
+    runs-on: ${{ fromJSON(needs.Plan.outputs.shard-runs-on)[matrix.shard] }}
     # See coverage-timeout-minutes' own description above for why this is a
     # backstop against a genuine hang (e.g. a cancellation that somehow still
     # didn't reach the Odoo child - see odoo_test_runner.py's own SIGTERM
