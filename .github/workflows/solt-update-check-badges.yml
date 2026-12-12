@@ -18,6 +18,12 @@ name: Update Check Badges (Reusable)
 on:
   workflow_call:
     inputs:
+      runs-on:
+        description: >-
+          JSON for this workflow's runs-on: a label string ('"ubuntu-latest"') or a label list ('["self-hosted","linux","x64","soltein"]'). Callers pass a repository variable so a self-hosted runner can be switched off without editing the workflow.
+        required: false
+        type: string
+        default: '"ubuntu-latest"'
       odoo-version:
         required: true
         type: string
@@ -96,7 +102,7 @@ on:
 jobs:
   Badges:
     name: Update Check Badges
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
     steps:
       - name: Update badges (Gist)
         env:

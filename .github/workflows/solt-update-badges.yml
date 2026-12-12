@@ -10,6 +10,12 @@ name: Update Badges (Reusable)
 on:
   workflow_call:
     inputs:
+      runs-on:
+        description: >-
+          JSON for this workflow's runs-on: a label string ('"ubuntu-latest"') or a label list ('["self-hosted","linux","x64","soltein"]'). Callers pass a repository variable so a self-hosted runner can be switched off without editing the workflow.
+        required: false
+        type: string
+        default: '"ubuntu-latest"'
       python-version:
         description: 'Python version to use (auto-detected if not set)'
         required: false
@@ -51,7 +57,7 @@ env:
 jobs:
   Update-Badges:
     name: Documentation Badges
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
 
     steps:
       - uses: actions/checkout@v4
