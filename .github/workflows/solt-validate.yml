@@ -87,7 +87,7 @@ on:
         value: ${{ jobs.Validate.outputs.ruff_changed }}
 
 env:
-  SOLT_PRE_COMMIT_VERSION: v1.6.26
+  SOLT_PRE_COMMIT_VERSION: v1.6.27
 
 jobs:
   Validate:
