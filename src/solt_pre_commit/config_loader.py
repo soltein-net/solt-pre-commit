@@ -282,6 +282,8 @@ DEFAULT_SEVERITY: dict[str, str] = {
     "xml_dangerous_filter_wo_user": Severity.WARNING,
     "xml_hardcoded_id": Severity.WARNING,
     "xml_duplicate_view_priority": Severity.WARNING,
+    # Report dates - warning
+    "xml_report_fixed_date_format": Severity.WARNING,
     # Deprecations - warning
     "xml_deprecated_tree_attribute": Severity.WARNING,
     "xml_deprecated_data_node": Severity.WARNING,
