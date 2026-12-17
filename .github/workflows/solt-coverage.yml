@@ -517,7 +517,23 @@ jobs:
         env:
           SIBLING_REPOS: ${{ inputs.sibling-repos }}
         run: |
-          pip install --upgrade pip
+          # pip retries a connection that fails to open, not a response cut halfway: one
+          # dropped index page ("IncompleteRead") ended a shard, and its tests never ran.
+          pip_install() {
+            local attempt
+            for attempt in 1 2 3; do
+              if pip install "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                echo "::warning::pip install $* failed (attempt $attempt of 3), retrying"
+                sleep $((attempt * 10))
+              fi
+            done
+            return 1
+          }
+
+          pip_install --upgrade pip
           # A lockfile is a starting point, not a ceiling.
           #
           # odoo/requirements.txt is a reproducibility lockfile: it pins to what
@@ -537,7 +553,7 @@ jobs:
           # explicit pin is a decision; the drift worth guarding against is the
           # unpinned dependency that creeps upward, and that one still lands on
           # Odoo's tested version because nothing asks it to move.
-          pip install -r odoo/requirements.txt
+          pip_install -r odoo/requirements.txt
           # Guarded like the sibling-repos loop below: a repo with no Python
           # deps beyond Odoo itself (e.g. a themes-only repo) legitimately
           # has no requirements.txt at all. Unconditionally installing it
@@ -546,7 +562,7 @@ jobs:
           # found" in every later step, from a repo that was never wrong to
           # not ship a requirements.txt (hit in soltein-net/solt-themes).
           if [ -f repo/requirements.txt ]; then
-            pip install -r repo/requirements.txt
+            pip_install -r repo/requirements.txt
           fi
           if [ -n "$SIBLING_REPOS" ]; then
             # See the "Checkout sibling repos" step - same space-vs-newline
@@ -558,11 +574,11 @@ jobs:
               path="${line##*:}"
               if [ -f "$path/requirements.txt" ]; then
                 echo "Installing sibling dependencies: $path/requirements.txt"
-                pip install -r "$path/requirements.txt"
+                pip_install -r "$path/requirements.txt"
               fi
             done <<< "$SIBLING_REPOS"
           fi
-          pip install coverage
+          pip_install coverage
           # Not on PyPI - installed straight from the tagged commit instead.
           # A composite action referenced by relative path was tried here to
           # share this literal with solt-validate.yml/solt-update-badges.yml,
@@ -571,7 +587,7 @@ jobs:
           # relative path can't resolve. Back to a plain per-file env var
           # (env.SOLT_PRE_COMMIT_VERSION below) - bump it here, and in the
           # identical block in the other two files, on every release.
-          pip install "git+https://github.com/soltein-net/solt-pre-commit.git@${SOLT_PRE_COMMIT_VERSION}"
+          pip_install "git+https://github.com/soltein-net/solt-pre-commit.git@${SOLT_PRE_COMMIT_VERSION}"
 
           # The guard, and it replaces the constraint rather than joining it.
           # Not "did any version change against a list somebody maintains", but
