@@ -166,7 +166,7 @@ on:
         value: ${{ jobs.Combine.outputs.coverage_pct }}
 
 env:
-  SOLT_PRE_COMMIT_VERSION: v1.6.27
+  SOLT_PRE_COMMIT_VERSION: v1.6.28
 
 jobs:
   # ---------------------------------------------------------------------------
