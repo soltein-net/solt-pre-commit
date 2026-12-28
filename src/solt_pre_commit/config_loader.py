@@ -559,11 +559,61 @@ class ChangedFilesDetector:
             self._log("Failed to get staged files")
             return set()
 
+    def _pull_request_base_side(self) -> str | None:
+        """The first parent of the merge commit GitHub checks out for a pull request
+        (refs/pull/N/merge), fetched at depth 1 when the clone lacks it; None when HEAD is not
+        that merge commit or its parent cannot be fetched.
+
+        GitHub builds that merge commit on the base branch as it was at that moment, so the base
+        branch's tip may already hold later merges; the first parent is the tree the pull
+        request was merged onto.
+        """
+        if not re.fullmatch(r"refs/pull/\d+/merge", os.environ.get("GITHUB_REF", "")):
+            return None
+        try:
+            commit = subprocess.run(
+                ["git", "cat-file", "commit", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout
+        except subprocess.CalledProcessError:
+            return None
+        header = commit.split("\n\n", 1)[0]
+        parents = [line.split()[1] for line in header.splitlines() if line.startswith("parent ")]
+        if len(parents) != 2:
+            return None
+        base_side = parents[0]
+        present = subprocess.run(["git", "cat-file", "-e", f"{base_side}^{{commit}}"], capture_output=True)
+        if present.returncode != 0:
+            fetched = subprocess.run(["git", "fetch", "origin", base_side, "--depth=1"], capture_output=True)
+            if fetched.returncode != 0:
+                self._log(f"Could not fetch the merge commit's base side {base_side}")
+                return None
+        return base_side
+
     def _get_ci_changed_files(self) -> set[str]:
         """Get changed files for CI (PR diff).
 
-        Uses three-dot diff to get only changes introduced by PR.
+        On GitHub's pull request merge commit, the diff against its first parent: exactly what
+        the pull request changes, whatever was merged into the base branch since. Elsewhere the
+        three-dot diff against the base branch, then the two-dot diff when the shallow clone has
+        no merge base.
         """
+        base_side = self._pull_request_base_side()
+        if base_side:
+            try:
+                result = subprocess.run(
+                    ["git", "diff", "--name-only", "--diff-filter=ACMR", base_side, "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                changed = {os.path.realpath(f) for f in result.stdout.strip().split("\n") if f}
+                self._log(
+                    f"Merge commit diff against its base side {base_side[:12]} found {len(changed)} changed files"
+                )
+                return changed
+            except subprocess.CalledProcessError:
+                self._log("Merge commit diff failed, falling back to the base branch")
+
         self._log(f"Detecting CI changed files vs {self.base_branch}")
 
         # Ensure base branch is available
