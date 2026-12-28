@@ -251,5 +251,69 @@ class TestSoltConfigDefaults:
         assert config.test_db_host == "localhost"
 
 
+def _git(cwd, *args):
+    """Run git in `cwd` with a fixed identity and return its stdout."""
+    return subprocess.run(
+        ["git", "-c", "user.name=ci", "-c", "user.email=ci@example.com", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def _commit(repo, relative_path, text, message):
+    """Write `text` to `relative_path` in `repo` and commit it; return the commit."""
+    path = repo / relative_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    _git(repo, "add", relative_path)
+    _git(repo, "commit", "-q", "-m", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+class TestCiChangedFiles:
+    """The files of a pull request as CI sees them: GitHub's merge commit, checked out at depth 1."""
+
+    def _pull_request_checkout(self, tmp_path):
+        """An upstream where `main` moved on after GitHub built the PR's merge commit, and the
+        depth-1 checkout of that merge commit actions/checkout makes; returns the checkout."""
+        upstream = tmp_path / "upstream"
+        upstream.mkdir()
+        _git(upstream, "init", "-q", "-b", "main")
+        _git(upstream, "config", "uploadpack.allowAnySHA1InWant", "true")
+        _commit(upstream, "module_base/models.py", "base\n", "base")
+        _commit(upstream, "module_other/models.py", "other\n", "another module")
+        _git(upstream, "checkout", "-q", "-b", "feature")
+        _commit(upstream, "module_pr/models.py", "pr\n", "the pull request")
+        _git(upstream, "checkout", "-q", "main")
+        _git(upstream, "checkout", "-q", "-b", "merge-ref")
+        _git(upstream, "merge", "-q", "--no-ff", "-m", "Merge feature into main", "feature")
+        _git(upstream, "update-ref", "refs/pull/1/merge", "HEAD")
+        _git(upstream, "checkout", "-q", "main")
+        _commit(upstream, "module_other/models.py", "merged meanwhile\n", "another PR merged into main")
+        merge_commit = _git(upstream, "rev-parse", "refs/pull/1/merge")
+
+        checkout = tmp_path / "checkout"
+        checkout.mkdir()
+        _git(checkout, "init", "-q")
+        _git(checkout, "remote", "add", "origin", upstream.as_uri())
+        _git(checkout, "fetch", "-q", "--depth=1", "origin", f"+{merge_commit}:refs/remotes/pull/1/merge")
+        _git(checkout, "checkout", "-q", "refs/remotes/pull/1/merge")
+        return checkout
+
+    def test_a_pull_request_counts_only_its_own_files_when_the_base_moved_on(self, tmp_path, monkeypatch):
+        checkout = self._pull_request_checkout(tmp_path)
+        monkeypatch.chdir(checkout)
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.setenv("GITHUB_BASE_REF", "main")
+        monkeypatch.setenv("GITHUB_REF", "refs/pull/1/merge")
+        monkeypatch.delenv("SOLT_BASE_BRANCH", raising=False)
+
+        changed = ChangedFilesDetector().get_changed_files()
+
+        assert changed == {str((checkout / "module_pr" / "models.py").resolve())}
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
