@@ -94,6 +94,9 @@ severity:
   xml_hardcoded_id: warning
   xml_duplicate_view_priority: warning
 
+  # Report dates
+  xml_report_fixed_date_format: warning
+
   # Deprecations
   xml_deprecated_tree_attribute: warning
   xml_deprecated_data_node: warning

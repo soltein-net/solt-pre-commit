@@ -9,16 +9,103 @@ Supports Odoo versions: 17.0, 18.0, 19.0
 Detects:
 - Deprecated active_id, active_ids, active_model usage
 - Alert elements without proper role
+- Dates a QWeb report prints in a format of its own instead of the language's
 - Other problematic patterns in views
 """
 
+import ast
 import re
+import warnings
 from collections import defaultdict
-from typing import List, Optional
+from typing import Iterator, List, Optional, Tuple
 
 from lxml import etree
 
 from .config_loader import DEFAULT_ODOO_VERSION
+
+# QWeb directives whose value reaches the document. A condition (t-if) prints
+# nothing, and an attribute (t-att-*) is read by the browser or by the system
+# the XML is for, which set their own format.
+QWEB_OUTPUT_DIRECTIVES = {"t-out", "t-esc", "t-raw", "t-value"}
+QWEB_FORMAT_STRING_DIRECTIVES = {"t-valuef", "t-valuef.translate"}
+
+# The two ways QWeb interpolates an expression in a format string
+QWEB_INTERPOLATION = re.compile(r"#\{(.+?)\}|\{\{(.+?)\}\}")
+
+# <!-- solt-hooks:disable=<check> required-by: <who requires it> -->
+EXEMPTION = re.compile(r"^\s*solt-hooks:disable=(?P<check>\w+)(?:\s+required-by:(?P<who>.*))?", re.DOTALL)
+
+
+def _is_fixed_strftime_format(pattern: str) -> bool:
+    """Tell whether a strftime pattern writes a day, a month and a year.
+
+    A month name counts: strftime takes it from the server's locale, never
+    from the language of the document.
+    """
+    codes = set(re.findall(r"%[-_0^#]?([A-Za-z])", pattern.replace("%%", "")))
+    return bool(codes & set("DFxc")) or all(codes & set(part) for part in ("de", "mbBh", "yY"))
+
+
+def _is_fixed_babel_format(pattern: str) -> bool:
+    """Tell whether a babel pattern writes a day, a month and a year in figures.
+
+    A month name does not count: babel writes it in the language of the
+    document, and the language has no date format with names to use instead.
+    """
+    fields = [match.group() for match in re.finditer(r"([A-Za-z])\1*", re.sub(r"'[^']*'", "", pattern))]
+    return (
+        any(field[0] in "dD" for field in fields)
+        and any(field in ("M", "MM", "L", "LL") for field in fields)
+        and any(field[0] in "yYu" for field in fields)
+    )
+
+
+def _strings(nodes: List[ast.AST]) -> Iterator[str]:
+    """Yield the string literals of some expressions."""
+    for node in nodes:
+        for child in ast.walk(node):
+            if isinstance(child, ast.Constant) and isinstance(child.value, str):
+                yield child.value
+
+
+def _fixed_formats_of_expression(expression: str, is_options: bool) -> Iterator[str]:
+    """Yield the fixed date formats an expression of a QWeb directive uses."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(" ".join(expression.split("\n")).strip(), mode="eval")
+    except (SyntaxError, ValueError):
+        return
+
+    for node in ast.walk(tree):
+        strftime_args, babel_args = [], []
+        if isinstance(node, ast.Call):
+            name = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+            if name == "strftime":
+                strftime_args = node.args + [keyword.value for keyword in node.keywords]
+            elif name in ("format_date", "format_datetime"):
+                babel_args = node.args[1:] + [k.value for k in node.keywords if k.arg in ("date_format", "dt_format")]
+            elif name == "dict" and is_options:
+                babel_args = [keyword.value for keyword in node.keywords if keyword.arg == "format"]
+        elif isinstance(node, ast.Dict) and is_options:
+            babel_args = [
+                value
+                for key, value in zip(node.keys, node.values, strict=True)
+                if isinstance(key, ast.Constant) and key.value == "format"
+            ]
+        yield from filter(_is_fixed_strftime_format, _strings(strftime_args))
+        yield from filter(_is_fixed_babel_format, _strings(babel_args))
+
+
+def _fixed_formats_of_attribute(name: str, value: str) -> Iterator[str]:
+    """Yield the fixed date formats a QWeb attribute prints with."""
+    if name == "t-options-format":
+        yield from _fixed_formats_of_expression(f"{{'format': {value}}}", is_options=True)
+    elif name in QWEB_OUTPUT_DIRECTIVES or name == "t-options":
+        yield from _fixed_formats_of_expression(value, is_options=name == "t-options")
+    elif name in QWEB_FORMAT_STRING_DIRECTIVES:
+        for match in QWEB_INTERPOLATION.finditer(value):
+            yield from _fixed_formats_of_expression(match.group(1) or match.group(2), is_options=False)
 
 
 class ChecksOdooModuleXMLAdvanced:
@@ -213,3 +300,92 @@ class ChecksOdooModuleXMLAdvanced:
                         f'Views ({view_ids}) inherit from "{inherit_ref}" '
                         f"with same priority {priority}"
                     )
+
+    def check_report_fixed_date_format(self):
+        """Detect dates a QWeb report prints in a format of its own.
+
+        A date must follow the date format of the language (res.lang), which
+        t-field and the date and datetime widgets already do. A format an
+        authority or another system requires is exempted by a comment right
+        before the element, naming who requires it:
+
+            <!-- solt-hooks:disable=xml_report_fixed_date_format required-by: SAT, CFDI 4.0 schema -->
+        """
+        check = "xml_report_fixed_date_format"
+        for manifest_data in self.manifest_datas:
+            tree = manifest_data.get("tree")
+            if tree is None:
+                continue
+
+            filename = manifest_data["filename"]
+            with open(filename, encoding="utf-8", errors="replace") as source:
+                lines = source.read().split("\n")
+
+            for node, sourceline in self._iter_qweb_elements(tree):
+                attributes = node.items()
+                if node.tag == "attribute":  # an inheriting template sets one by name
+                    attributes = [(node.get("name", ""), node.text or "")]
+                formats = [
+                    pattern for name, value in attributes for pattern in _fixed_formats_of_attribute(name, value)
+                ]
+                if not formats:
+                    continue
+                exemption = self._get_exemption(node, check)
+                if exemption:
+                    continue
+                advice = (
+                    "use t-field without format, or t-out with the date/datetime widget"
+                    if exemption is None
+                    else 'the exemption must name who requires it, "required-by: <who>"'
+                )
+                for pattern in formats:
+                    lineno = self._find_line_in_tag(lines, node.tag, sourceline, pattern)
+                    self.checks_errors[check].append(f'{filename}:{lineno} Fixed date format "{pattern}": {advice}')
+
+    @staticmethod
+    def _iter_qweb_elements(tree) -> Iterator[Tuple[etree._Element, int]]:
+        """Yield the elements of a file with their line, HTML kept as text included.
+
+        A document template may hold its body in a CDATA section, which the XML
+        parser gives as the text of the <field>.
+        """
+        for node in tree.iter(etree.Element):
+            yield node, node.sourceline
+            if node.tag == "field" and "<" in (node.text or "") and " t-" in node.text:
+                body = etree.fromstring(f"<div>{node.text}</div>", etree.HTMLParser())
+                for child in body.iter(etree.Element):
+                    yield child, node.sourceline + child.sourceline - 1
+
+    @staticmethod
+    def _get_exemption(node, check: str) -> Optional[str]:
+        """Return who requires what a check reports on an element.
+
+        Returns:
+            The text after "required-by:" in the comment right before the
+            element, "" if that comment names nobody, None if there is no
+            comment disabling the check.
+        """
+        comment = node.getprevious()
+        if comment is None or comment.tag is not etree.Comment or (comment.tail or "").strip():
+            return None
+        match = EXEMPTION.match(comment.text or "")
+        if not match or match["check"] != check:
+            return None
+        who = (match["who"] or "").strip()
+        return who if re.search(r"\w{2}", who) else ""
+
+    @staticmethod
+    def _find_line_in_tag(lines: List[str], tag: str, sourceline: int, text: str) -> int:
+        """Return the line of a text inside a start tag.
+
+        libxml2 gives the line where the tag ends, which in a tag of several
+        lines is not the one to edit.
+        """
+        name = re.escape(tag.rpartition("}")[2])
+        tag_start = re.compile(rf"<(?:[\w.-]+:)?{name}\b")
+        for lineno in range(min(sourceline, len(lines)), 0, -1):
+            if text in lines[lineno - 1]:
+                return lineno
+            if tag_start.search(lines[lineno - 1]):
+                break
+        return sourceline

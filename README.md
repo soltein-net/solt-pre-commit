@@ -60,6 +60,7 @@ Comprehensive pre-commit and CI/CD infrastructure for Odoo modules. **Catches er
     - [Odoo Version](#odoo-version)
     - [Validation Scope](#validation-scope)
     - [Severity Customization](#severity-customization)
+    - [Report Date Formats](#report-date-formats)
     - [Skip Lists](#skip-lists)
     - [Cross-Repo Testing](#cross-repo-testing)
     - [Branch Naming](#branch-naming)
@@ -553,6 +554,7 @@ Catches these Odoo warnings **before** they appear in your logs:
 - `xml_deprecated_openerp_xml_node` - `<openerp>` node instead of `<odoo>`
 - `xml_deprecated_t_raw` - Deprecated `t-raw` QWeb directive (use `t-out`)
 - `xml_deprecated_qweb_directive` - Other deprecated QWeb directives (`t-esc-options`, etc.)
+- `xml_report_fixed_date_format` - A QWeb report prints a date in a fixed format instead of the language's ([what it reports, and how to exempt a date](#report-date-formats))
 - `xml_not_valid_char_link` - Invalid characters in a link/script resource path
 
 ### Info
@@ -628,6 +630,36 @@ severity:
   # Make field attributes blocking
   python_field_missing_string: error
 ```
+
+### Report Date Formats
+
+`xml_report_fixed_date_format` keeps the dates of QWeb content - `<template>` and the bodies of `solt.document.template`, also when they are kept as text in a CDATA section - in the date format of the language (`res.lang`).
+
+It reports a format that writes the day, the month and the year:
+
+| Reported | Use instead |
+|----------|-------------|
+| `t-field="o.date" t-options="{'format': 'dd/MM/yyyy'}"`, also as `t-options-format` | `t-field="o.date"` |
+| `t-out="o.date.strftime('%d/%m/%Y')"` | `t-field="o.date"`, or `t-out` with `t-options="{'widget': 'date'}"` for a computed date |
+| `format_date(d, date_format='dd/MM/yyyy')`, `format_datetime(d, dt_format='dd/MM/yyyy HH:mm')` | `t-out` with `t-options="{'widget': 'date'}"` or `{'widget': 'datetime', 'hide_seconds': True}` |
+
+For the time of printing, give the `datetime` widget `datetime.datetime.now()`: it rejects a value that already has a time zone, as the `now` of a document template does.
+
+It does not report:
+
+- A time, a month or a year alone, or a day and month without the year: the language has no format for them.
+- A babel format with the name of the month (`d MMM y`), which babel writes in the language. `strftime` with `%B` or `%b` is reported: it takes the name from the server's locale.
+- What is read and not printed: conditions (`t-if`), attributes (`t-att-*`), domains, `eval` and file names (`print_report_name`).
+- A date without a format (`t-out="o.date"`), or one written in Python or Excel: telling that it is a date needs the model's fields.
+
+**Exempting a date.** When an authority or another system sets the format, say who in a comment right before the element. It covers that element only, not the ones inside it:
+
+```xml
+<!-- solt-hooks:disable=xml_report_fixed_date_format required-by: GS1, application identifier 17 -->
+<t t-set="expiration" t-value="lot.expiration_date.strftime('%y%m%d')"/>
+```
+
+Without `required-by:` and a name, the date is still reported.
 
 ### Skip Lists
 
