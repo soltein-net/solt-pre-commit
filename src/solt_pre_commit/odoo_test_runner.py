@@ -442,6 +442,8 @@ def run(
                 # is also what the caller needs to balance shards by real cost instead of
                 # round-robin. One line per module, emitted once at the end.
                 "--log-handler=odoo.tests.stats:INFO",
+                # "Starting <test> ..." per test: the heartbeat that keeps the idle watchdog off a long passing class.
+                *(f"--log-handler=odoo.addons.{module}.tests:INFO" for module in modules),
                 f"--test-tags={test_tags}",
                 "--stop-after-init",
             ]
