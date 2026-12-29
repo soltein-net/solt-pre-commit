@@ -879,3 +879,27 @@ class TestMainShard:
             otr.main()
         assert captured["modules"] == ["a", "b"]
         assert captured["install_modules"] is None and captured["coverage_file"] is None
+
+
+class TestEachTestIsAHeartbeat:
+    def test_the_tests_of_each_tested_module_log_their_start_so_a_long_passing_class_is_not_taken_for_a_hang(self, fake_env):
+        """Only the tested modules get the heartbeat; those installed for the registry run no test."""
+        tmp_path, config = fake_env
+        captured = {}
+
+        def fake_popen(cmd, **kwargs):
+            captured["cmd"] = cmd
+            proc = mock.Mock()
+            proc.stdout = iter([])
+            proc.wait.return_value = 0
+            return proc
+
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)), mock.patch(
+            "subprocess.Popen", side_effect=fake_popen
+        ):
+            otr.run(["mod_a", "mod_b"], config, env_root=tmp_path, install_modules=["mod_a", "mod_b", "mod_c"])
+
+        handlers = [arg for arg in captured["cmd"] if arg.startswith("--log-handler=odoo.addons.")]
+        assert handlers == ["--log-handler=odoo.addons.mod_a.tests:INFO", "--log-handler=odoo.addons.mod_b.tests:INFO"]
+        # After the WARNING default, or it would close them again.
+        assert captured["cmd"].index(handlers[0]) > captured["cmd"].index("--log-handler=:WARNING")
