@@ -56,7 +56,7 @@ def _combine_script():
 def _combine(tmp_path, shards, coverage_result):
     """Run Combine over ``shards`` ({index: result or None}) and return (exit code, outputs)."""
     for index, result in shards.items():
-        shard_dir = tmp_path / "shard-artifacts" / ("shard-data-%d" % index)
+        shard_dir = tmp_path / "shard-artifacts" / ("coverage-shard-data-%d-attempt1" % index)
         shard_dir.mkdir(parents=True)
         (shard_dir / "modules-tested.txt").write_text("module_%d" % index)
         if result is not None:
