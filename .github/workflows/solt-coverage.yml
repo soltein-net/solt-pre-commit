@@ -1017,8 +1017,9 @@ jobs:
           # (coverage-html-<run_id>), which actions/upload-artifact@v4
           # rejects as a duplicate (unlike v3, it does not silently merge or
           # overwrite). A no-op naming-wise when shards=1 (one leg, one name,
-          # same as before).
-          name: coverage-html-${{ github.run_id }}-shard${{ matrix.shard }}
+          # same as before). Attempt-suffixed for the same reason as the shard
+          # data below: a re-run would leave two reports with one name.
+          name: coverage-html-${{ github.run_id }}-shard${{ matrix.shard }}-attempt${{ github.run_attempt }}
           path: htmlcov/
           retention-days: 30
 
@@ -1033,7 +1034,12 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-shard-data-${{ matrix.shard }}
+          # Attempt-suffixed: the artifacts of every attempt stay in the run, and
+          # of those sharing a name download-artifact keeps the one with the
+          # highest id, which is not always the newest. Combine picks each
+          # shard's latest attempt itself. Not `overwrite: true`: its delete is
+          # best effort, and a failed one silently leaves both.
+          name: coverage-shard-data-${{ matrix.shard }}-attempt${{ github.run_attempt }}
           path: shard-output/
           # actions/upload-artifact@v4 drops dotfiles by default (its glob
           # doesn't match hidden files unless told to) - the whole point of
@@ -1081,6 +1087,11 @@ jobs:
       test_result: ${{ steps.combine.outputs.test_result }}
       coverage_pct: ${{ steps.combine.outputs.coverage_pct }}
     steps:
+      - name: Drop shard data left by another run
+        # A self-hosted runner may keep its workspace between jobs, and
+        # download-artifact does not empty its target directory.
+        run: rm -rf shard-artifacts
+
       - name: Download every shard's data
         # continue-on-error, not gating this job on the download succeeding:
         # a pattern matching zero artifacts (Coverage was entirely skipped,
@@ -1175,7 +1186,13 @@ jobs:
 
           unfinished = os.environ.get("COVERAGE_RESULT") in ("failure", "cancelled")
 
-          shard_dirs = sorted(d for d in glob.glob("shard-artifacts/*/") if os.path.isdir(d))
+          # Each shard counts by its latest attempt. "Re-run failed jobs" repeats
+          # only some shards, so the others are still on an earlier attempt.
+          latest_attempts = {}
+          for shard_dir in glob.glob("shard-artifacts/*/"):
+              shard, _, attempt = shard_dir.rstrip("/").rpartition("-attempt")
+              latest_attempts[shard] = max(latest_attempts.get(shard, 0), int(attempt))
+          shard_dirs = sorted(f"{shard}-attempt{attempt}/" for shard, attempt in latest_attempts.items())
           if not shard_dirs and unfinished:
               print(f"No shard data, and Coverage ended '{os.environ['COVERAGE_RESULT']}': "
                     "no shard finished, so nothing was verified.")
@@ -1277,7 +1294,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-html-combined-${{ github.run_id }}
+          name: coverage-html-combined-${{ github.run_id }}-attempt${{ github.run_attempt }}
           path: htmlcov/
           if-no-files-found: ignore
           retention-days: 30
