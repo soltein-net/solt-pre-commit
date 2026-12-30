@@ -52,7 +52,7 @@ on:
         required: true
 
 env:
-  SOLT_PRE_COMMIT_VERSION: v1.6.29
+  SOLT_PRE_COMMIT_VERSION: v1.6.30
 
 jobs:
   Update-Badges:
